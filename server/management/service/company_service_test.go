@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/gofeatureflag/flag-management-system/server/management/model"
 	"github.com/gofeatureflag/flag-management-system/server/management/repository"
 	"github.com/gofeatureflag/flag-management-system/server/management/service"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -341,6 +343,92 @@ func TestCompanyServiceMembers(t *testing.T) {
 		assertLastAudit(t, db, model.AuditTargetCompanyMember, user.ID, `{"role":"admin"}`, "")
 		assert.ErrorIs(t, svc.RemoveMember(ctx, model.UserActor(actor.ID), company.ID, user.ID), service.ErrNotFound)
 	})
+
+	// The guard relies on READ COMMITTED: a repeatable read default (set on
+	// the server or in db.url) would count admins from before the wait.
+	rrCfg := db.Pool.Config()
+	rrCfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+	rrPool, err := pgxpool.NewWithConfig(ctx, rrCfg)
+	require.NoError(t, err)
+	t.Cleanup(rrPool.Close)
+	for _, conn := range []struct {
+		name string
+		db   *repository.DB
+	}{{"default", db}, {"repeatable read default", &repository.DB{Pool: rrPool}}} {
+		t.Run("two admins demoting each other concurrently keep one: "+conn.name, func(t *testing.T) {
+			svc := newCompanyService(conn.db)
+			co := testutil.SeedCompany(t, db, "Race "+conn.name)
+			a := testutil.SeedUser(t, db, "race-a-"+conn.name+"@acme.com", "A", false)
+			b := testutil.SeedUser(t, db, "race-b-"+conn.name+"@acme.com", "B", false)
+			testutil.SetCompanyMember(t, db, co.ID, a.ID, model.CompanyRoleAdmin)
+			testutil.SetCompanyMember(t, db, co.ID, b.ID, model.CompanyRoleAdmin)
+			// Locking both admins' rows holds each write after its last-admin
+			// check, where a check-then-act guard lets both through.
+			release := holdLock(t, db, `SELECT 1 FROM users WHERE id IN ($1, $2) FOR NO KEY UPDATE`, a.ID, b.ID)
+			demote := start(t, db, func() error {
+				return svc.UpdateMember(ctx, model.UserActor(actor.ID), co.ID, a.ID, model.CompanyRoleMember)
+			})
+			remove := start(t, db, func() error { return svc.RemoveMember(ctx, model.UserActor(actor.ID), co.ID, b.ID) })
+			release()
+			require.NoError(t, demote())
+			require.ErrorIs(t, remove(), service.ErrConflict)
+			var admins int
+			require.NoError(t, db.Pool.QueryRow(ctx,
+				`SELECT COUNT(*) FROM users WHERE company_id = $1 AND company_role = 'admin'`, co.ID).Scan(&admins))
+			assert.Equal(t, 1, admins)
+		})
+	}
+
+	t.Run("removing a member doesn't deadlock with a team add", func(t *testing.T) {
+		teams := newTeamService(db)
+		co := testutil.SeedCompany(t, db, "Deadlock")
+		team := testutil.SeedTeam(t, db, co.ID, "Platform")
+		var admins [3]*model.User
+		for i := range admins {
+			admins[i] = testutil.SeedUser(t, db, fmt.Sprintf("dl-%d@acme.com", i), "A", false)
+			testutil.SetCompanyMember(t, db, co.ID, admins[i].ID, model.CompanyRoleAdmin)
+		}
+		a, b := admins[0], admins[1]
+		testutil.AddTeamMember(t, db, team.ID, a.ID, model.RoleAdmin)
+		// Holding the team row and a's team membership stops both writes
+		// mid-way, so they then run together: the add's foreign-key check on b
+		// must not wait for locks the removal holds while it waits on a's row.
+		release := holdLock(t, db, `SELECT 1 FROM teams t JOIN team_members m ON m.team_id = t.id
+			WHERE t.id = $1 AND m.user_id = $2 FOR NO KEY UPDATE`, team.ID, a.ID)
+		add := start(t, db, func() error {
+			_, _, err := teams.AddMember(ctx, model.UserActor(actor.ID), team.ID, &model.AddMemberRequest{Email: b.Email, Role: model.RoleEditor})
+			return err
+		})
+		remove := start(t, db, func() error { return svc.RemoveMember(ctx, model.UserActor(actor.ID), co.ID, a.ID) })
+		require.Equal(t, 2, lockWaiters(db), "both writes wait on the held lock")
+		release()
+		assert.NoError(t, add())
+		assert.NoError(t, remove())
+	})
+
+	t.Run("deleting a company doesn't deadlock with an add", func(t *testing.T) {
+		co := testutil.SeedCompany(t, db, "Doomed")
+		admin := testutil.SeedUser(t, db, "doomed-admin@acme.com", "A", false)
+		testutil.SetCompanyMember(t, db, co.ID, admin.ID, model.CompanyRoleAdmin)
+		joiner := testutil.SeedUser(t, db, "doomed-joiner@acme.com", "J", false)
+		// Holding the joiner's row stops the add after its guard, with the
+		// delete then waiting on the add.
+		release := holdLock(t, db, `SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, joiner.ID)
+		add := start(t, db, func() error {
+			_, _, err := svc.AddMember(ctx, model.UserActor(actor.ID), co.ID, &model.AddCompanyMemberRequest{
+				Email: joiner.Email, Role: model.CompanyRoleMember,
+			})
+			return err
+		})
+		del := start(t, db, func() error { return svc.Delete(ctx, model.UserActor(actor.ID), co.ID) })
+		require.Equal(t, 2, lockWaiters(db), "both writes wait on a lock")
+		release()
+		assert.NoError(t, add())
+		assert.NoError(t, del())
+		m, err := svc.Membership(ctx, joiner.ID)
+		require.NoError(t, err)
+		assert.Nil(t, m, "detached by the delete that ran after the add")
+	})
 }
 
 func TestCompanyServiceRoleAndMembership(t *testing.T) {
@@ -397,4 +485,61 @@ func TestCompanyServiceMonoCompany(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, model.CompanyRoleMember, role)
 	assert.Equal(t, 0, auditCount(t, db, model.AuditActionDelete, model.AuditTargetCompanyMember))
+}
+
+// TestMonoCompanyConcurrentCreates races two creates of the first company. A
+// SHARE lock on companies lets reads through but holds every insert, so both
+// creates are past any read-only check before either can insert. Without a
+// guard taken before the insert, the loser deadlocks with the winner (each
+// attaches the other's admin) or fails on its own admin row, instead of the
+// clean 409 asserted here. Not part of
+// TestCompanyServiceMonoCompany or TestOnboardingMonoCompany: they create the
+// company first, and this race needs an empty companies table.
+func TestMonoCompanyConcurrentCreates(t *testing.T) {
+	type services struct {
+		companies  *service.CompanyService
+		onboarding *service.OnboardingService
+	}
+	tests := []struct {
+		name   string
+		second func(ctx context.Context, s services, admin *model.User) error
+	}{
+		{"POST /companies twice", func(ctx context.Context, s services, admin *model.User) error {
+			_, err := s.companies.Create(ctx, model.UserActor(admin.ID), companyReq("Beta", admin.Email))
+			return err
+		}},
+		{"POST /companies and onboarding", func(ctx context.Context, s services, admin *model.User) error {
+			_, err := s.onboarding.CreateCompanyForNewUser(ctx, model.UserActor(admin.ID), true,
+				&model.CreateCompanyRequest{DisplayName: "Beta"})
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := testutil.StartPostgres(t)
+			companyRepo, userRepo, auditRepo := repository.NewCompanyRepo(db), repository.NewUserRepo(db),
+				repository.NewAuditRepo(db)
+			s := services{
+				companies:  service.NewCompanyService(companyRepo, userRepo, auditRepo, true),
+				onboarding: service.NewOnboardingService(companyRepo, userRepo, auditRepo, true),
+			}
+			ctx := t.Context()
+			first := testutil.SeedUser(t, db, "first@acme.com", "First", true)
+			second := testutil.SeedUser(t, db, "second@acme.com", "Second", true)
+
+			release := holdLock(t, db, `LOCK TABLE companies IN SHARE MODE`)
+			waitFirst := start(t, db, func() error {
+				_, err := s.companies.Create(ctx, model.UserActor(first.ID), companyReq("Acme", first.Email))
+				return err
+			})
+			waitSecond := start(t, db, func() error { return tt.second(ctx, s, second) })
+			release()
+
+			require.NoError(t, waitFirst())
+			assert.ErrorIs(t, waitSecond(), service.ErrMonoCompanyExists)
+			var n int
+			require.NoError(t, db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM companies`).Scan(&n))
+			assert.Equal(t, 1, n, "invariant: the loser rolls back either way")
+		})
+	}
 }

@@ -105,9 +105,9 @@ func (r *CompanyRepo) Update(
 // transaction.
 func (r *CompanyRepo) Delete(ctx context.Context, id string) error {
 	err := pgx.BeginFunc(ctx, r.db.Pool, func(tx pgx.Tx) error {
-		// Locking the company first makes a concurrent SetMember's foreign-key
-		// check wait for the delete and then fail, instead of slipping a member
-		// in between the detach and the delete.
+		// Locking the company first makes a concurrent membership write wait
+		// for the delete and then fail, instead of slipping a member in
+		// between the detach and the delete.
 		if err := tx.QueryRow(ctx, `SELECT id FROM companies WHERE id = $1 FOR UPDATE`, id).Scan(&id); err != nil {
 			return err
 		}
@@ -141,33 +141,55 @@ const companyMemberCols = `id, company_id, id AS user_id, email, name, company_r
 // SetMember assigns a user to a company with the given role and returns the
 // membership plus the previous role ("" when newly added), both from the
 // write itself. Fails with ErrConflictOrNotFound if the user doesn't exist or
-// is attached to a different company (one company per user).
+// is attached to a different company (one company per user), and with
+// ErrLastCompanyAdmin if it would demote the company's only admin.
 func (r *CompanyRepo) SetMember(
 	ctx context.Context, companyID, userID string, role model.CompanyRole,
 ) (*model.CompanyMember, model.CompanyRole, error) {
-	return r.memberWrite(ctx, `
+	return r.memberWrite(ctx, role != model.CompanyRoleAdmin, companyID, userID, `
 		UPDATE users SET company_id = $1, company_role = $2, updated_at = NOW()
 		WHERE id = $3 AND (company_id IS NULL OR company_id = $1)
 		RETURNING `+companyMemberCols+`, old.company_role`,
 		ErrConflictOrNotFound, companyID, role, userID)
 }
 
+// ErrCompanyExists is returned by CreateWithAdmin in mono company mode when a
+// company already exists.
+var ErrCompanyExists = errors.New("a company already exists")
+
 // CreateWithAdmin creates a company in one transaction and, unless adminID is
 // "", makes that user its admin, so a failed assignment leaves no empty
 // company behind. The admin must not belong to any company yet
-// (ErrConflictOrNotFound otherwise). attachUnassigned also makes every user
-// without a company a member: in mono company mode everyone belongs to the
-// single company, including those who logged in before it existed.
+// (ErrConflictOrNotFound otherwise). In mono company mode it fails with
+// ErrCompanyExists when a company exists, and makes every user without a
+// company a member: everyone belongs to the single company, including those
+// who logged in before it existed.
 func (r *CompanyRepo) CreateWithAdmin(
-	ctx context.Context, req *model.CreateCompanyRequest, adminID string, attachUnassigned bool,
+	ctx context.Context, req *model.CreateCompanyRequest, adminID string, mono bool,
 ) (*model.Company, *model.CompanyMember, error) {
 	var c model.Company
 	var admin *model.CompanyMember
-	err := pgx.BeginFunc(ctx, r.db.Pool, func(tx pgx.Tx) error {
+	// READ COMMITTED: the insert's mono check must see a company committed
+	// while this create waited on the lock, and the users updates below
+	// re-check company_id against concurrent commits instead of failing to
+	// serialize.
+	err := pgx.BeginTxFunc(ctx, r.db.Pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if mono {
+			// Serializes mono creates. The check is in the insert, a later
+			// statement, so its snapshot is taken once the lock is held.
+			_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('goff-studio:mono-company', 0))`)
+			if err != nil {
+				return err
+			}
+		}
 		err := scanCompany(tx.QueryRow(ctx,
-			`INSERT INTO companies (display_name, description, relay_proxy_url) VALUES ($1, $2, $3)
+			`INSERT INTO companies (display_name, description, relay_proxy_url)
+			 SELECT $1, $2, $3 WHERE NOT $4 OR NOT EXISTS (SELECT 1 FROM companies)
 			 RETURNING `+companyCols,
-			req.DisplayName, req.Description, req.RelayProxyURL), &c)
+			req.DisplayName, req.Description, req.RelayProxyURL, mono), &c)
+		if isNoRows(err) {
+			return ErrCompanyExists
+		}
 		if err != nil {
 			return err
 		}
@@ -186,7 +208,7 @@ func (r *CompanyRepo) CreateWithAdmin(
 			}
 			admin = &m
 		}
-		if attachUnassigned {
+		if mono {
 			_, err = tx.Exec(ctx, `UPDATE users SET company_id = $1, company_role = 'member', updated_at = NOW()
 				WHERE company_id IS NULL`, c.ID)
 		}
@@ -199,10 +221,11 @@ func (r *CompanyRepo) CreateWithAdmin(
 }
 
 // UpdateMemberRole sets an existing member's role and returns the previous one.
+// Fails with ErrLastCompanyAdmin if it would demote the company's only admin.
 func (r *CompanyRepo) UpdateMemberRole(
 	ctx context.Context, companyID, userID string, role model.CompanyRole,
 ) (*model.CompanyMember, model.CompanyRole, error) {
-	return r.memberWrite(ctx, `
+	return r.memberWrite(ctx, role != model.CompanyRoleAdmin, companyID, userID, `
 		UPDATE users SET company_role = $3, updated_at = NOW()
 		WHERE company_id = $1 AND id = $2
 		RETURNING `+companyMemberCols+`, old.company_role`,
@@ -210,14 +233,16 @@ func (r *CompanyRepo) UpdateMemberRole(
 }
 
 // memberWrite runs a users write returning companyMemberCols plus the previous
-// role; zero rows → notFound.
+// role, behind the last-admin guard when demote is set; zero rows → notFound.
 func (r *CompanyRepo) memberWrite(
-	ctx context.Context, q string, notFound error, args ...any,
+	ctx context.Context, demote bool, companyID, userID, q string, notFound error, args ...any,
 ) (*model.CompanyMember, model.CompanyRole, error) {
 	var m model.CompanyMember
 	var prev *model.CompanyRole
-	err := r.db.Pool.QueryRow(ctx, q, args...).
-		Scan(&m.ID, &m.CompanyID, &m.UserID, &m.Email, &m.Name, &m.Role, &m.CreatedAt, &prev)
+	err := companyAdmins.write(ctx, r.db, demote, companyID, userID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, q, args...).
+			Scan(&m.ID, &m.CompanyID, &m.UserID, &m.Email, &m.Name, &m.Role, &m.CreatedAt, &prev)
+	})
 	if err != nil {
 		// 23503: the company doesn't exist (or is being deleted).
 		var pgErr *pgconn.PgError
@@ -234,10 +259,11 @@ func (r *CompanyRepo) memberWrite(
 
 // RemoveMember detaches the user from the company and, in the same
 // transaction, drops their explicit roles on the company's teams so a former
-// member keeps no team access. It returns the role the user had.
+// member keeps no team access. It returns the role the user had, or
+// ErrLastCompanyAdmin if the user is the company's only admin.
 func (r *CompanyRepo) RemoveMember(ctx context.Context, companyID, userID string) (model.CompanyRole, error) {
 	var prev model.CompanyRole
-	err := pgx.BeginFunc(ctx, r.db.Pool, func(tx pgx.Tx) error {
+	err := companyAdmins.write(ctx, r.db, true, companyID, userID, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx,
 			`UPDATE users SET company_id = NULL, company_role = NULL, updated_at = NOW()
 			 WHERE company_id = $1 AND id = $2 RETURNING old.company_role`, companyID, userID).Scan(&prev)
